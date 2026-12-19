@@ -1,0 +1,127 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  mypy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          pipx run --spec mypy==2.3.1 mypy --strict build
+          pipx run --spec mypy==2.3.1 mypy --strict test
+
+  toxcore-android:
+    uses: ./.github/workflows/toxcore.yml
+    with:
+      target: android
+      runs-on: ubuntu-latest
+    secrets: inherit
+
+  toxcore-linux:
+    uses: ./.github/workflows/toxcore.yml
+    with:
+      target: linux
+      runs-on: ubuntu-latest
+    secrets: inherit
+
+  toxcore-windows:
+    uses: ./.github/workflows/toxcore.yml
+    with:
+      target: windows
+      runs-on: ubuntu-latest
+    secrets: inherit
+
+  toxcore-apple:
+    uses: ./.github/workflows/toxcore.yml
+    with:
+      target: apple
+      runs-on: macos-26
+    secrets: inherit
+
+  android:
+    needs: toxcore-android
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [btox, go-tox, htox, js-tox, ktox, pytox, qtox, qtox-widgets, rtox, toxic]
+    uses: ./.github/workflows/app.yml
+    with:
+      system: android
+      app: ${{ matrix.app }}
+      runs-on: ubuntu-latest
+      toxcore: android
+    secrets: inherit
+
+  linux:
+    needs: toxcore-linux
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [btox, go-tox, htox, htox-terminal, ktox, qtox, qtox-widgets, rtox, toxic]
+    uses: ./.github/workflows/app.yml
+    with:
+      system: linux
+      app: ${{ matrix.app }}
+      runs-on: ubuntu-latest
+      toxcore: linux
+    secrets: inherit
+
+  macos:
+    needs: toxcore-apple
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [btox, go-tox, htox, ktox, rtox]
+    uses: ./.github/workflows/app.yml
+    with:
+      system: macos
+      app: ${{ matrix.app }}
+      runs-on: macos-26
+      toxcore: apple
+    secrets: inherit
+
+  web:
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [htox]
+    uses: ./.github/workflows/app.yml
+    with:
+      system: web
+      app: ${{ matrix.app }}
+      runs-on: ubuntu-latest
+    secrets: inherit
+
+  ios:
+    needs: toxcore-apple
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [btox, htox, rtox]
+    uses: ./.github/workflows/app.yml
+    with:
+      system: ios
+      app: ${{ matrix.app }}
+      runs-on: macos-26
+      toxcore: apple
+    secrets: inherit
+
+  windows:
+    needs: toxcore-windows
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [btox]
+    uses: ./.github/workflows/app.yml
+    with:
+      system: windows
+      app: ${{ matrix.app }}
+      runs-on: windows-2022
+      toxcore: windows
+    secrets: inherit
