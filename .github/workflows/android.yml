@@ -1,0 +1,107 @@
+name: android
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  mypy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx run --spec mypy==2.3.1 mypy --strict build
+
+  # Build c-toxcore/other/android once and share the Nix store paths and lock
+  # file with the app jobs, so every app builds against the same toxcore.
+  toxcore:
+    name: toxcore for Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v17
+        with:
+          name: toktok
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          # The Android SDK licence doesn't allow us to upload it.
+          pushFilter: "(androidsdk|android-sdk|-ndk-|ndk-toolchain|bionic-prebuilt|platform-tools|build-tools|cmdline-tools|emulator)"
+      - name: Clone sources
+        run: ./build --fetch-only
+      - name: Build toxcore
+        run: |
+          out=$(nix-build src/c-toxcore/other/android -A toxcore --no-out-link)
+          nix copy --to "file://$PWD/out/nix-cache" "$out"
+          echo "$out" >out/nix-cache/toxcore-android
+      - uses: actions/upload-artifact@v7
+        with:
+          name: toxcore
+          path: |
+            out/sources.lock
+            out/nix-cache
+          if-no-files-found: error
+
+  app:
+    name: ${{ matrix.app }}
+    needs: toxcore
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [btox, go-tox, htox, js-tox, ktox, pytox, qtox, qtox-widgets, rtox, toxic]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v17
+        with:
+          name: toktok
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          # The Android SDK licence doesn't allow us to upload it.
+          pushFilter: "(androidsdk|android-sdk|-ndk-|ndk-toolchain|bionic-prebuilt|platform-tools|build-tools|cmdline-tools|emulator)"
+      - uses: actions/download-artifact@v8
+        with:
+          name: toxcore
+          path: out
+      - name: Import toxcore
+        run: nix copy --from "file://$PWD/out/nix-cache" --no-check-sigs "$(cat out/nix-cache/toxcore-android)"
+      - name: Set up debug keystore
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          [ -n "$KEYSTORE" ] || { echo "::error::Set the ANDROID_DEBUG_KEYSTORE secret."; exit 1; }
+          mkdir -p ~/.android
+          base64 -d <<<"$KEYSTORE" >~/.android/debug.keystore
+          # Android Gradle plugin 8 doesn't look in ~/.android on the runners
+          # and makes a new key. Every version looks here first.
+          echo "ANDROID_USER_HOME=$HOME/.android" >>"$GITHUB_ENV"
+      - uses: actions/cache@v6.1.0
+        if: matrix.app == 'rtox'
+        with:
+          path: ~/.cache/rtox-android
+          key: rtox-android-${{ github.run_id }}
+          restore-keys: rtox-android-
+      - name: Clone sources
+        run: ./build --fetch-only --lock out/sources.lock
+      - uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.app }}-${{ github.run_id }}
+          restore-keys: ccache-${{ matrix.app }}-
+      - name: Set up ccache
+        run: |
+          nix-env -f src/c-toxcore/other/android -iA pkgs.ccache
+          ccache --max-size 1G
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >>"$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >>"$GITHUB_ENV"
+      - name: Build
+        run: ./build --verbose --no-fetch ${{ matrix.app }}
+      - name: ccache statistics
+        if: always()
+        run: ccache --show-stats
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.app }}
+          path: out/android/${{ matrix.app }}.apk
+          if-no-files-found: error

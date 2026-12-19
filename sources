@@ -1,0 +1,25 @@
+# Development branches for the apps. These are cloned into src/ using the same
+# layout as a toktok-stack checkout, because the apps refer to each other by
+# relative path.
+#
+# dir                 url                                         branch
+c-toxcore             https://github.com/iphydf/c-toxcore         array-params
+hs-toxcore            https://github.com/iphydf/hs-toxcore        full-impl
+hs-toxcore-c          https://github.com/iphydf/hs-toxcore-c      apigen
+hs-toxav              https://github.com/iphydf/hs-toxav          client
+hs-toxsync            https://github.com/iphydf/hs-toxsync        client
+hs-schema             https://github.com/iphydf/hs-schema         codec
+hs-msgpack-types      https://github.com/iphydf/hs-msgpack-types  master
+hs-msgpack-binary     https://github.com/iphydf/hs-msgpack-binary typed-get
+hs-msgpack-arbitrary  https://github.com/iphydf/hs-msgpack-arbitrary master
+third_party/hatter    https://github.com/iphydf/hatter            dev
+hs-tox                https://github.com/iphydf/hs-tox            client
+btox                  https://github.com/iphydf/btox              feats
+jvm-toxcore-c         https://github.com/iphydf/jvm-toxcore-c     client
+go-toxcore-c          https://github.com/iphydf/go-toxcore-c      client
+js-toxcore-c          https://github.com/iphydf/js-toxcore-c      client
+py_toxcore_c          https://github.com/iphydf/py-toxcore-c      apigen
+rs-toxcore-c          https://github.com/iphydf/rs-toxcore-c      chats-devs
+toxic                 https://github.com/iphydf/toxic             android
+qtox                  https://github.com/iphydf/qTox              qml-ui
+ci_tools              https://github.com/iphydf/ci-tools          master
