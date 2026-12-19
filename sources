@@ -5,7 +5,8 @@
 # dir                 url                                         branch
 c-toxcore             https://github.com/iphydf/c-toxcore         array-params
 hs-toxcore            https://github.com/iphydf/hs-toxcore        full-impl
-hs-toxcore-c          https://github.com/iphydf/hs-toxcore-c      apigen
+lean-toxcore          https://github.com/iphydf/lean-toxcore      impl
+hs-toxcore-c          https://github.com/iphydf/hs-toxcore-c      machine
 hs-toxav              https://github.com/iphydf/hs-toxav          client
 hs-toxsync            https://github.com/iphydf/hs-toxsync        client
 hs-schema             https://github.com/iphydf/hs-schema         codec
@@ -23,3 +24,5 @@ rs-toxcore-c          https://github.com/iphydf/rs-toxcore-c      chats-devs
 toxic                 https://github.com/iphydf/toxic             android
 qtox                  https://github.com/iphydf/qTox              qml-ui
 ci_tools              https://github.com/iphydf/ci-tools          master
+# c-toxcore's other/deploy builds the dependencies with these scripts.
+dockerfiles           https://github.com/TokTok/dockerfiles       master

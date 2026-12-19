@@ -1,0 +1,59 @@
+name: toxcore
+
+# Build toxcore for apps that don't build it themselves, with c-toxcore's own
+# scripts. Android's is a Nix store path, which we pass on as a binary cache.
+# The others are tarballs, because artifacts lose symlinks and file modes.
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      runs-on:
+        required: true
+        type: string
+
+jobs:
+  toxcore:
+    name: ${{ inputs.target }}
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - if: inputs.target == 'android'
+        uses: cachix/install-nix-action@v31
+      - if: inputs.target == 'android'
+        uses: cachix/cachix-action@v17
+        with:
+          name: toktok
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          # The Android SDK licence doesn't allow us to upload it. We push
+          # toxcore ourselves below.
+          skipPush: true
+      - if: inputs.target == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build yasm
+      - if: inputs.target != 'android' && inputs.target != 'windows'
+        uses: actions/cache@v6.1.0
+        with:
+          path: src/c-toxcore/deps-prefix-*
+          key: toxcore-deps-${{ inputs.target }}
+      - name: Build toxcore
+        run: python build --verbose --toxcore ${{ inputs.target }}
+      - name: Pack toxcore
+        run: |
+          if [ ${{ inputs.target }} = android ]; then
+            out=$(readlink -f out/toxcore/android)
+            cachix push toktok "$out"
+            nix copy --to "file://$PWD/out/nix-cache" "$out"
+            echo "$out" >out/nix-cache/toxcore-android
+          else
+            tar -C out -cf out/toxcore.tar toxcore
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: toxcore-${{ inputs.target }}
+          path: ${{ inputs.target == 'android' && 'out/nix-cache' || 'out/toxcore.tar' }}
+          if-no-files-found: error

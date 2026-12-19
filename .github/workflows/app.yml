@@ -1,0 +1,202 @@
+name: app
+
+# Build one app for one system, then test it.
+
+on:
+  workflow_call:
+    inputs:
+      system:
+        required: true
+        type: string
+      app:
+        required: true
+        type: string
+      runs-on:
+        required: true
+        type: string
+      # The toxcore artifact the app takes, if any.
+      toxcore:
+        required: false
+        type: string
+        default: ""
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build
+    runs-on: ${{ inputs.runs-on }}
+    env:
+      # Whether the app builds with Nix. hTox does on Apple systems too.
+      NIX: ${{ inputs.system == 'android' || inputs.system == 'linux' || inputs.system == 'web' || (contains(fromJSON('["ios", "macos"]'), inputs.system) && inputs.app == 'htox') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - if: env.NIX == 'true'
+        uses: cachix/install-nix-action@v31
+      - if: env.NIX == 'true'
+        uses: cachix/cachix-action@v17
+        with:
+          name: toktok
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          # The Android SDK licence doesn't allow us to upload it. The stdenv for
+          # Android refers to the NDK, so that would be uploaded with it.
+          pushFilter: "(androidsdk|android-sdk|-ndk-|ndk-toolchain|bionic-prebuilt|platform-tools|build-tools|cmdline-tools|emulator|stdenv-linux)"
+      - if: inputs.app == 'btox' && inputs.system != 'android'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: "3.47.4"
+          cache: true
+      - if: inputs.app == 'btox' && inputs.system == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          ninja-build libgtk-3-dev libsecret-1-dev libjitterentropy3-dev libzstd-dev
+      - if: inputs.app == 'ktox' && inputs.system == 'macos'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - if: inputs.toxcore != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: toxcore-${{ inputs.toxcore }}
+          path: ${{ inputs.toxcore == 'android' && 'out/nix-cache' || 'out' }}
+      - name: Unpack toxcore
+        if: inputs.toxcore != ''
+        run: |
+          if [ ${{ inputs.toxcore }} = android ]; then
+            nix copy --from "file://$PWD/out/nix-cache" --no-check-sigs "$(cat out/nix-cache/toxcore-android)"
+          else
+            tar -C out -xf out/toxcore.tar
+          fi
+      - name: Set up debug keystore
+        if: inputs.system == 'android'
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          [ -n "$KEYSTORE" ] || { echo "::error::Set the ANDROID_DEBUG_KEYSTORE secret."; exit 1; }
+          mkdir -p ~/.android
+          base64 -d <<<"$KEYSTORE" >~/.android/debug.keystore
+          # Android Gradle plugin 8 doesn't look in ~/.android on the runners
+          # and makes a new key. Every version looks here first.
+          echo "ANDROID_USER_HOME=$HOME/.android" >>"$GITHUB_ENV"
+      - uses: actions/cache@v6.1.0
+        if: inputs.system == 'android' && inputs.app == 'rtox'
+        with:
+          path: ~/.cache/rtox-android
+          key: rtox-android-${{ github.run_id }}
+          restore-keys: rtox-android-
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: gradle-${{ inputs.system }}-${{ inputs.app }}
+      - name: Clone sources
+        run: python build --fetch-only
+      # The test job fetches the same commits as this build.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sources-${{ inputs.system }}-${{ inputs.app }}
+          path: out/sources.lock
+          if-no-files-found: error
+      - uses: actions/cache@v6.1.0
+        if: inputs.system == 'android'
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ inputs.app }}-${{ github.run_id }}
+          restore-keys: ccache-${{ inputs.app }}-
+      - name: Set up ccache
+        if: inputs.system == 'android'
+        run: |
+          nix-env -f src/c-toxcore/other/android -iA pkgs.ccache
+          ccache --max-size 1G
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >>"$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >>"$GITHUB_ENV"
+      - name: Build
+        run: python build --verbose --no-fetch --system ${{ inputs.system }} ${{ inputs.app }}
+      - name: ccache statistics
+        if: always() && inputs.system == 'android'
+        run: ccache --show-stats
+      # Also after a failed build, so downloads that worked aren't repeated.
+      - uses: actions/cache/save@v6.1.0
+        if: always()
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: gradle-${{ inputs.system }}-${{ inputs.app }}
+      # APKs as they are, for installing; anything else as a tarball, because
+      # artifacts lose symlinks and file modes.
+      - name: Pack
+        if: inputs.system != 'android'
+        run: cd out && tar -cf ${{ inputs.app }}.tar ${{ inputs.system }}/${{ inputs.app }}*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.system }}-${{ inputs.app }}
+          path: ${{ inputs.system == 'android' && format('out/android/{0}.*apk', inputs.app) || format('out/{0}.tar', inputs.app) }}
+          if-no-files-found: error
+
+  test:
+    name: test
+    needs: build
+    # We don't test web builds yet.
+    if: inputs.system != 'web'
+    runs-on: ${{ inputs.runs-on }}
+    env:
+      # Whether the app builds with Nix. hTox does on macOS too.
+      NIX: ${{ inputs.system == 'android' || inputs.system == 'linux' || inputs.system == 'web' || (inputs.system == 'macos' && inputs.app == 'htox') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - if: env.NIX == 'true'
+        uses: cachix/install-nix-action@v31
+      - if: env.NIX == 'true'
+        uses: cachix/cachix-action@v17
+        with:
+          name: toktok
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          # The Android SDK licence doesn't allow us to upload it. The stdenv for
+          # Android refers to the NDK, so that would be uploaded with it.
+          pushFilter: "(androidsdk|android-sdk|-ndk-|ndk-toolchain|bionic-prebuilt|platform-tools|build-tools|cmdline-tools|emulator|stdenv-linux)"
+      - if: inputs.app == 'btox' && inputs.system == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          ninja-build libgtk-3-dev libsecret-1-dev libjitterentropy3-dev libzstd-dev
+      - name: Let the emulator use KVM
+        if: inputs.system == 'android'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: actions/download-artifact@v8
+        with:
+          name: sources-${{ inputs.system }}-${{ inputs.app }}
+          path: out
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.system }}-${{ inputs.app }}
+          path: ${{ inputs.system == 'android' && 'out/android' || 'out' }}
+      - name: Unpack
+        if: inputs.system != 'android'
+        run: tar -C out -xf out/${{ inputs.app }}.tar
+      # The test runs desktop apps where they were built, e.g. in their Nix
+      # shell.
+      - name: Clone sources
+        run: python build --fetch-only --lock out/sources.lock
+      - name: Test
+        run: python test --system ${{ inputs.system }} ${{ inputs.app }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-${{ inputs.system }}-${{ inputs.app }}
+          path: |
+            out/test/${{ inputs.system }}/${{ inputs.app }}
+            out/test/${{ inputs.system }}/device/*.log
+          if-no-files-found: ignore

@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""Start each app and check that it keeps running.
+
+Usage: ./test [--system SYSTEM] [--wait SECONDS] [APP...]
+
+Tests apps built by ./build in out/SYSTEM (all by default) on an Android
+emulator, iOS simulator, or this machine (under Xvfb on Linux). Each app must
+stay running for --wait seconds without crashing. On Android, it must also
+expose accessibility text. Screenshots and logs go to out/test/SYSTEM/APP/.
+"""
+
+import argparse
+import contextlib
+import json
+import os
+import plistlib
+import signal
+import subprocess
+import sys
+import time
+import unicodedata
+import re
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from clients import CTOXCORE, OUT, ROOT, SRC, SYSTEMS, App, install_brew, remove, run_out, shown
+
+TEST = OUT / "test"
+# x86_64 image with arm64 translation.
+ANDROID_IMAGE = "system-images;android-35;google_apis;x86_64"
+
+
+class Device(Protocol):
+    def check(self, name: str, app: App, out: Path, wait: int) -> list[str]:
+        """Start the app and return any problems found."""
+        ...
+
+
+def nix_tools(attr: str) -> Path:
+    return Path(
+        run_out(
+            ["nix-build", "--no-out-link", str(ROOT / "nix/tools.nix"), "--arg", "c-toxcore", str(CTOXCORE), "-A", attr]
+        )
+    )
+
+
+def wait_until(condition: Callable[[], bool], timeout: int) -> bool:
+    start = time.monotonic()
+    while not condition():
+        if time.monotonic() - start > timeout:
+            return False
+        time.sleep(1)
+    return True
+
+
+def alive_for(wait: int, alive: Callable[[], bool]) -> int | None:
+    """Return elapsed seconds if the app stopped. Otherwise return None."""
+    def stopped() -> bool:
+        # Check twice in case a single adb call fails.
+        if alive():
+            return False
+        time.sleep(1)
+        return not alive()
+
+    start = time.monotonic()
+    while (elapsed := time.monotonic() - start) < wait:
+        if stopped():
+            return int(elapsed)
+        time.sleep(2)
+    return wait if stopped() else None
+
+
+def screen_nodes(window: str, package: str) -> list[tuple[str, tuple[int, int]]]:
+    """Return (text, tap point) for each `package` node in a uiautomator dump.
+
+    We use the nearest clickable node or button, like a screen reader.
+    """
+    nodes = []
+
+    def centre(node: ET.Element) -> tuple[int, int]:
+        # bounds="[x1,y1][x2,y2]"
+        x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds", "")))
+        return (x1 + x2) // 2, (y1 + y2) // 2
+
+    def walk(node: ET.Element, control: ET.Element | None) -> None:
+        if node.get("clickable") == "true" or node.get("class", "").endswith(".Button"):
+            control = node
+        text = (node.get("text") or node.get("content-desc") or "").strip()
+        # Screen readers skip format characters like zero-width spaces.
+        text = "".join(c for c in text if unicodedata.category(c) != "Cf")
+        if node.get("package") == package and text:
+            nodes.append((text, centre(control if control is not None else node)))
+        for child in node:
+            walk(child, control)
+
+    walk(ET.fromstring(window), None)
+    return nodes
+
+
+@dataclass(frozen=True)
+class Wait:
+    """Wait for text or a label matching `pattern`."""
+
+    pattern: str
+    timeout: int = 30
+
+
+@dataclass(frozen=True)
+class Tap:
+    """Tap the node matching `pattern`."""
+
+    pattern: str
+    timeout: int = 30
+
+
+@dataclass(frozen=True)
+class Type:
+    """Tap `pattern` and type `text` (newlines press Enter)."""
+
+    pattern: str
+    text: str
+    timeout: int = 30
+
+
+Step = Wait | Tap | Type
+
+# Buttons pressing and other actions to test once the app runs.
+SCENARIOS: dict[str, list[Step]] = {
+    "go-tox": [
+        Wait("No chats yet.*"),
+        Wait("online.*", timeout=180),
+        Tap("Me"),
+        # TODO(iphydf): Fix in Gio upstream (or file a bug).
+        # Wait("[0-9A-F]{76}"),
+    ],
+    "htox": [
+        Wait(r"Copy my Tox ID \([0-9A-F]+…\)"),
+        Tap("Tox User"),
+        Wait("My Tox ID"),
+        Tap("Back"),
+        Wait("Online.*", timeout=180),
+    ],
+    "js-tox": [
+        Wait(r"Copy my Tox ID \([0-9A-F]+…\)"),
+        Wait(r"Online \(.*", timeout=180),
+    ],
+    "ktox": [
+        Wait(r"Copy my Tox ID \([0-9A-F]+…\)"),
+        Wait("Online.*", timeout=180),
+    ],
+    "pytox": [
+        Wait(r"Copy my Tox ID \([0-9A-F]+\.\.\.\)"),
+        Wait(".*, Online", timeout=180),
+    ],
+    "qtox": [
+        Type("Profile name", "Test"),
+        Tap("Create profile"),
+        Wait("Test, Online, .*", timeout=180),
+    ],
+    "qtox-widgets": [
+        Type("Username input field", "Test"),
+        Tap("Create Profile, .*"),
+        Tap("Open profile, .*"),
+        Wait(r"(?s)[0-9A-F]{76}, .*"),
+    ],
+    "rtox": [
+        Wait(r"Copy my Tox ID \([0-9a-f]+…\)"),
+        Wait("Profile, Online.*", timeout=180),
+    ],
+    "toxic": [
+        Type(r"Y/n \(q to quit\)", "n\n"),
+        Wait(r".*\[(UDP|TCP)\].*", timeout=180),
+    ],
+}
+
+
+class Emulator:
+    def __init__(self, work: Path) -> None:
+        start = time.monotonic()
+        sdk = nix_tools("android")
+        print(f"got the emulator in {int(time.monotonic() - start)} s", flush=True)
+        root = sdk / "libexec/android-sdk"
+        self.adb_path = str(root / "platform-tools/adb")
+        self.aapt2 = str(sorted((root / "build-tools").glob("*/aapt2"))[-1])
+        self.serial = "emulator-5554"
+        # Point avdmanager and the emulator at the same AVD directory.
+        home = work / "home"
+        user_home = home / ".android"
+        self.env = {
+            **os.environ,
+            "HOME": str(home),
+            "ANDROID_SDK_ROOT": str(root),
+            "ANDROID_HOME": str(root),
+            "ANDROID_USER_HOME": str(user_home),
+            "ANDROID_EMULATOR_HOME": str(user_home),
+            "ANDROID_AVD_HOME": str(user_home / "avd"),
+        }
+        avd = user_home / "avd/clients.avd"
+        subprocess.run(
+            [str(sdk / "bin/avdmanager"), "create", "avd", "--force", "--name", "clients", "--package", ANDROID_IMAGE,
+             "--device", "pixel_6", "--path", str(avd)],
+            input="no\n", text=True, env=self.env, check=True, stdout=subprocess.DEVNULL,
+        )
+        with (avd / "config.ini").open("a") as config:
+            config.write("hw.ramSize=4096\nhw.gpu.enabled=yes\nhw.gpu.mode=swiftshader_indirect\n"
+                         "disk.dataPartition.size=4G\n")
+        self.log = work / "emulator.log"
+        with self.log.open("w") as log:
+            self.proc = subprocess.Popen(
+                [str(root / "emulator/emulator"), "-avd", "clients", "-port", "5554", "-no-window", "-no-audio",
+                 "-no-boot-anim", "-no-metrics", "-no-snapshot", "-gpu", "swiftshader_indirect", "-memory", "4096"],
+                env=self.env, stdout=log, stderr=subprocess.STDOUT,
+            )
+        self.boot()
+
+    def adb(self, *args: str, timeout: int = 60) -> str:
+        result = subprocess.run(
+            [self.adb_path, "-s", self.serial, *args], env=self.env, capture_output=True, text=True, timeout=timeout
+        )
+        return result.stdout + result.stderr
+
+    def shell(self, command: str) -> str:
+        return self.adb("shell", command).strip()
+
+    def boot(self) -> None:
+        start = time.monotonic()
+        while self.shell("getprop sys.boot_completed") != "1":
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"the emulator exited (see {shown(self.log)})")
+            if time.monotonic() - start > 600:
+                raise RuntimeError(f"the emulator didn't boot in 10 minutes (see {shown(self.log)})")
+            time.sleep(5)
+        while "package:" not in self.shell("pm list packages android"):
+            time.sleep(2)
+        # Translated arm64 apps sometimes crash right after boot.
+        time.sleep(15)
+        for setting in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+            self.shell(f"settings put global {setting} 0")
+        self.shell("svc power stayon true; input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
+        self.enable_accessibility()
+        print(f"emulator booted in {int(time.monotonic() - start)} s", flush=True)
+
+    def enable_accessibility(self) -> None:
+        """Enable an accessibility service so UI toolkits expose the screen.
+
+        We skip TalkBack and Switch Access because they change how taps work.
+        """
+        services = re.findall(r"\S+/\S+", self.shell(
+            "cmd package query-services --brief -a android.accessibilityservice.AccessibilityService"))
+        usable = [service for service in services if not re.search("TalkBack|SwitchAccess", service)]
+        if not usable:
+            raise RuntimeError(f"no usable accessibility service: {services}")
+        service = min(usable, key=lambda s: "accessibilitymenu" not in s.lower())
+        self.shell(f"settings put secure enabled_accessibility_services {service}")
+        self.shell("settings put secure accessibility_enabled 1")
+        print(f"accessibility service: {service} (of {' '.join(services)})", flush=True)
+
+    def close(self) -> None:
+        self.adb("emu", "kill")
+        try:
+            self.proc.wait(30)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+    def window(self) -> str | None:
+        """Dump the accessibility window XML."""
+        for _ in range(3):
+            if "dumped" in self.shell("uiautomator dump /sdcard/window.xml"):
+                return self.adb("exec-out", "cat /sdcard/window.xml")
+            time.sleep(2)
+        return None
+
+    def check(self, name: str, app: App, out: Path, wait: int) -> list[str]:
+        apk = OUT / f"android/{name}.x86_64.apk"
+        if not apk.exists():
+            apk = OUT / f"android/{name}.apk"
+        package = run_out([self.aapt2, "dump", "packagename", str(apk)])
+        self.adb("logcat", "-b", "all", "-c")
+        installed = self.adb("install", "-r", "-g", str(apk), timeout=600)
+        if "Success" not in installed:
+            return [f"didn't install: {installed.strip()}"]
+        problems = []
+        launched = self.shell(f"monkey -p {package} -c android.intent.category.LAUNCHER 1")
+        pid = ""
+
+        def started() -> bool:
+            nonlocal pid
+            pid = self.shell(f"pidof {package}").split(" ")[0]
+            return pid.isdigit()
+
+        if "Events injected: 1" not in launched:
+            problems.append(f"didn't start: {launched}")
+        # The process starts a little after monkey returns.
+        elif not wait_until(started, 30):
+            problems.append("didn't start a process in 30 s")
+        elif (stopped := alive_for(wait, lambda: self.shell(f"test -d /proc/{pid} && echo yes") == "yes")) is not None:
+            problems.append(f"stopped after {stopped} s")
+        if not problems:
+            window = self.window()
+            texts = [text for text, _ in screen_nodes(window, package)] if window else []
+            (out / "texts.txt").write_text("".join(f"{text}\n" for text in texts))
+            if window is None:
+                problems.append("couldn't read the window for accessibility services")
+            elif not texts:
+                problems.append("shows no text or labels to accessibility services")
+        if not problems and name in SCENARIOS:
+            problems += self.scenario(package, SCENARIOS[name])
+        crash = self.adb("logcat", "-b", "crash", "-d")
+        if package in crash:
+            # Also print the backtrace from the tombstone.
+            frames = [line.split(":", 3)[-1].strip() for line in crash.splitlines()
+                      if re.search(r" DEBUG +: +#\d+ pc ", line)]
+            problems.append("crashed: " + next(line for line in crash.splitlines() if package in line)
+                            + "".join(f"\n    {frame}" for frame in frames))
+        (out / "window.xml").write_text(self.window() or "")
+        screen = subprocess.run([self.adb_path, "-s", self.serial, "exec-out", "screencap -p"], env=self.env,
+                                capture_output=True)
+        (out / "screen.png").write_bytes(screen.stdout)
+        (out / "logcat.txt").write_text(self.adb("logcat", "-b", "all", "-d"))
+        (out / "crash.txt").write_text(crash)
+        self.adb("uninstall", package)
+        return problems
+
+    def find(self, package: str, pattern: str, timeout: int) -> tuple[str, tuple[int, int]] | None:
+        """Wait for the first node matching `pattern`."""
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
+            window = self.window()
+            for text, centre in screen_nodes(window, package) if window else []:
+                if re.fullmatch(pattern, text):
+                    return text, centre
+            time.sleep(2)
+        return None
+
+    def scenario(self, package: str, steps: list[Step]) -> list[str]:
+        for i, step in enumerate(steps, 1):
+            found = self.find(package, step.pattern, step.timeout)
+            if found is None:
+                return [f"step {i}, {step}: nothing matched in {step.timeout} s"]
+            text, (x, y) = found
+            print(f"  {step}: {text}", flush=True)
+            if isinstance(step, Tap | Type):
+                self.shell(f"input tap {x} {y}")
+            if isinstance(step, Type):
+                # Wait for the keyboard. Keys we send before then can get lost.
+                if not wait_until(self.keyboard_shown, step.timeout):
+                    return [f"step {i}, {step}: no keyboard in {step.timeout} s"]
+                for j, line in enumerate(step.text.split("\n")):
+                    if j > 0:
+                        self.shell("input keyevent KEYCODE_ENTER")
+                    # Slow apps drop characters from a longer `input text`. It
+                    # takes %s for a space.
+                    for c in line:
+                        self.shell(f"input text {c.replace(' ', '%s')!r}")
+                if "\n" not in step.text and (shown := self.field_text(package, (x, y), step.text)) != step.text:
+                    return [f"step {i}, {step}: the field shows {shown!r}"]
+        return []
+
+    def keyboard_shown(self) -> bool:
+        return "visible=true" in self.shell("dumpsys window | grep 'InsetsSource.*type=ime'")
+
+    def field_text(self, package: str, field: tuple[int, int], expected: str) -> str:
+        """Wait for the field at `field` to show `expected`. Return what it shows."""
+        shown = ""
+        start = time.monotonic()
+        while time.monotonic() - start < 10:
+            window = self.window()
+            texts = [text for text, centre in screen_nodes(window, package) if centre == field] if window else []
+            if expected in texts:
+                return expected
+            shown = " | ".join(texts)
+            time.sleep(1)
+        return shown
+
+
+class Simulator:
+    def __init__(self) -> None:
+        devices = json.loads(run_out(["xcrun", "simctl", "list", "devices", "available", "-j"]))["devices"]
+        self.udid: str = next(d["udid"] for ds in devices.values() for d in ds if d["name"].startswith("iPhone"))
+        subprocess.run(["xcrun", "simctl", "boot", self.udid], capture_output=True)
+        subprocess.run(["xcrun", "simctl", "bootstatus", self.udid], check=True, stdout=subprocess.DEVNULL)
+
+    def close(self) -> None:
+        subprocess.run(["xcrun", "simctl", "shutdown", self.udid], capture_output=True)
+
+    def check(self, name: str, app: App, out: Path, wait: int) -> list[str]:
+        bundle = OUT / f"ios/{name}.app"
+        with (bundle / "Info.plist").open("rb") as plist:
+            info = plistlib.load(plist)
+        bundle_id = str(info["CFBundleIdentifier"])
+        subprocess.run(["xcrun", "simctl", "install", self.udid, str(bundle)], check=True)
+        # Info messages aren't stored. Read them while the app runs.
+        log = out / "log.txt"
+        with log.open("w") as output:
+            logger = subprocess.Popen(
+                ["xcrun", "simctl", "spawn", self.udid, "log", "stream", "--level", "info", "--style", "compact",
+                 "--predicate", f'process == "{info["CFBundleExecutable"]}"'],
+                stdout=output, stderr=subprocess.STDOUT,
+            )
+        wait_until(lambda: log.stat().st_size > 0, 30)
+        # Simulator apps run locally; `launch` prints "BUNDLE_ID: PID".
+        launched = run_out(["xcrun", "simctl", "launch", f"--stdout={out / 'stdout.txt'}",
+                            f"--stderr={out / 'stderr.txt'}", self.udid, bundle_id])
+        pid = int(launched.rsplit(":", 1)[1])
+
+        def alive() -> bool:
+            try:
+                os.kill(pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+
+        stopped = alive_for(wait, alive)
+        subprocess.run(["xcrun", "simctl", "io", self.udid, "screenshot", str(out / "screen.png")], capture_output=True)
+        subprocess.run(["xcrun", "simctl", "terminate", self.udid, bundle_id], capture_output=True)
+        subprocess.run(["xcrun", "simctl", "uninstall", self.udid, bundle_id], capture_output=True)
+        logger.terminate()
+        logger.wait()
+        if stopped is not None:
+            return [f"stopped after {stopped} s (see {shown(log)})"]
+        if app.failed and app.failed in log.read_text(errors="replace"):
+            return [f"{app.failed} (see {shown(log)})"]
+        return []
+
+
+WINDOWS_SCREENSHOT = """
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$image = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+[System.Drawing.Graphics]::FromImage($image).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
+$image.Save($args[0])
+"""
+
+
+class Desktop:
+    def __init__(self, system: str, work: Path) -> None:
+        self.system = system
+        self.env = dict(os.environ)
+        self.xvfb: subprocess.Popen[bytes] | None = None
+        if system == "linux":
+            self.tools = nix_tools("linux")
+            read, write = os.pipe()
+            self.xvfb = subprocess.Popen(
+                [str(self.tools / "bin/Xvfb"), "-displayfd", str(write), "-screen", "0", "1280x800x24", "-nolisten",
+                 "tcp"],
+                pass_fds=(write,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            os.close(write)
+            with os.fdopen(read) as display:
+                self.env["DISPLAY"] = ":" + display.readline().strip()
+
+    def close(self) -> None:
+        if self.xvfb:
+            self.xvfb.terminate()
+            self.xvfb.wait()
+
+    def screenshot(self, path: Path) -> None:
+        if self.system == "linux":
+            command = [str(self.tools / "bin/import"), "-window", "root", str(path)]
+        elif self.system == "macos":
+            command = ["screencapture", "-x", str(path)]
+        else:
+            command = ["powershell", "-NoProfile", "-Command", WINDOWS_SCREENSHOT, str(path)]
+        if subprocess.run(command, env=self.env, capture_output=True).returncode != 0:
+            print(f"couldn't take a screenshot with {Path(command[0]).name}: {shown(path)}", flush=True)
+
+    def check(self, name: str, app: App, out: Path, wait: int) -> list[str]:
+        install_brew(app)
+        if app.run_setup:
+            with (out / "setup.txt").open("w") as log:
+                if subprocess.run(app.run_setup, cwd=SRC / app.dir, stdout=log, stderr=subprocess.STDOUT).returncode:
+                    return [f"setup failed (see {shown(out / 'setup.txt')})"]
+        env = dict(self.env)
+        # A runner has no terminal, so nothing says which kind `script` gives
+        # the apps that draw in one.
+        env.setdefault("TERM", "xterm-256color")
+        if self.system == "linux":
+            # Use a fresh profile.
+            env.update(XDG_CONFIG_HOME=str(out / "home/config"), XDG_DATA_HOME=str(out / "home/data"))
+        with (out / "output.txt").open("w") as log:
+            # Keep stdin open. toxic quits when its first question gets the end
+            # of the input as an answer.
+            proc = subprocess.Popen(app.run, cwd=SRC / app.dir, env=env, stdin=subprocess.PIPE, stdout=log,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        stopped = alive_for(wait, lambda: proc.poll() is None)
+        self.screenshot(out / "screen.png")
+        if stopped is not None:
+            return [f"stopped after {stopped} s with exit code {proc.returncode} (see {shown(out / 'output.txt')})"]
+        stop(proc)
+        return []
+
+
+def stop(proc: "subprocess.Popen[bytes]") -> None:
+    """Stop the process tree."""
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+    else:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+
+
+@contextlib.contextmanager
+def device(system: str, work: Path) -> Iterator[Device]:
+    remove(work)
+    work.mkdir(parents=True)
+    dev: Emulator | Simulator | Desktop
+    if system == "android":
+        dev = Emulator(work)
+    elif system == "ios":
+        dev = Simulator()
+    else:
+        dev = Desktop(system, work)
+    try:
+        yield dev
+    finally:
+        dev.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--system", default="android", choices=SYSTEMS)
+    parser.add_argument("--wait", type=int, default=30, help="seconds the app must keep running")
+    parser.add_argument("--work", type=Path, help="where the emulator keeps its files (default out/test/SYSTEM/device)")
+    parser.add_argument("apps", nargs="*")
+    args = parser.parse_args()
+
+    apps = SYSTEMS[args.system]
+    for name in args.apps:
+        if name not in apps:
+            parser.error(f"unknown app for {args.system}: {name} (known: {' '.join(apps)})")
+
+    ok = True
+    (OUT / "logs").mkdir(parents=True, exist_ok=True)
+    with device(args.system, args.work or TEST / args.system / "device") as dev, (OUT / "logs" / f"test-{args.system}.summary").open("w") as summary:
+        for name in args.apps or apps:
+            out = TEST / args.system / name
+            remove(out)
+            out.mkdir(parents=True)
+            try:
+                problems = dev.check(name, apps[name], out, args.wait)
+            except (OSError, subprocess.SubprocessError) as e:
+                problems = [str(e)]
+            line = f"{name:<14} " + ("ok" if not problems else "FAILED: " + "; ".join(problems))
+            print(line, flush=True)
+            summary.write(line + "\n")
+            ok = ok and not problems
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
