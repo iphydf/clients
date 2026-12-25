@@ -1,0 +1,26 @@
+# XcodeGen makes the Xcode project from this file.
+name: Driver
+options:
+  deploymentTarget:
+    iOS: "15.0"
+
+targets:
+  # A UI test that isn't for a certain app.
+  Driver:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - Driver.swift
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: chat.tox.driver
+
+schemes:
+  Driver:
+    build:
+      targets:
+        Driver: [test]
+    test:
+      targets:
+        - Driver

@@ -1,0 +1,63 @@
+name: walk
+
+# Use hTox in simulators like a person would.
+
+on:
+  push:
+    branches: [walk]
+
+permissions:
+  actions: read
+  contents: read
+
+# Macs are scarce, so don't cancel jobs that have one.
+concurrency:
+  group: walk
+
+jobs:
+  # The sound of calls, with crash reports.
+  sound:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: git clone --quiet --depth 1 --branch dev https://github.com/iphydf/hatter
+      - run: walk/sound/run.sh hatter out
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: walk sound
+          path: |
+            out/*.txt
+            out/*.ips
+  walk:
+    if: false
+    name: ${{ matrix.app }} ${{ matrix.parts }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {app: btox, parts: btox}
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      # The newest builds from the workflow "ci", so that we don't build them again.
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "{ios-${{ matrix.app }},toxcore-apple}"
+          merge-multiple: true
+          run-id: 51638203144
+          github-token: ${{ github.token }}
+          path: out
+      - run: tar -C out -xf out/${{ matrix.app }}.tar && tar -C out -xf out/toxcore.tar
+      - run: python walk/htox.py --system ios --app out/ios/${{ matrix.app }}.app
+          --toxcore out/toxcore/macos-arm64/lib/libtoxcore.dylib --out out/walk ${{ matrix.parts }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: walk ${{ matrix.app }} ${{ matrix.parts }}
+          path: out/walk
