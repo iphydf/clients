@@ -1,0 +1,77 @@
+name: walk
+
+# Use hTox in simulators like a person would.
+
+on:
+  push:
+    branches: [walk]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+# Macs are scarce, so don't cancel jobs that have one.
+concurrency:
+  group: walk
+
+jobs:
+  # The sound of calls, with crash reports. Only needed after changing how Hatter plays or records it.
+  sound:
+    if: false
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: git clone --quiet --depth 1 --branch dev https://github.com/iphydf/hatter
+      - run: walk/sound/run.sh hatter out
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: walk sound
+          path: |
+            out/*.txt
+            out/*.ips
+  htox:
+    name: ${{ matrix.parts }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # GitHub gives us five Macs at most, and cancels jobs that wait for 15 minutes.
+        parts:
+          - rules people starts
+          - update family photos odd taps
+          - chat files life
+          - texts typing pages options move
+          - looks crowd relay heavy calls numbers apps
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      # The newest builds from the workflow "ci", so that we don't build them again. It deletes old ones when it runs again. The part
+      # "update" begins with the iPhone build of 2026-12-25.
+      - run: |
+          get() {
+            mkdir -p "$2"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" >"$2/$1.zip"
+            unzip -q "$2/$1.zip" -d "$2"
+          }
+          newest() { gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$1&per_page=1" --jq '.artifacts[0].id'; }
+          get "$(newest ios-htox)" out
+          get "$(newest toxcore-apple)" out
+          get 17857299299 old
+          tar -C out -xf out/htox.tar
+          tar -C out -xf out/toxcore.tar
+          tar -C old -xf old/htox.tar
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: python walk/htox.py --system ios --app out/ios/htox.app --old old/ios/htox.app
+          --toxcore out/toxcore/macos-arm64/lib/libtoxcore.dylib --out out/walk ${{ matrix.parts }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: walk ${{ matrix.parts }}
+          path: out/walk
